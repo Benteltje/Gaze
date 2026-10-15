@@ -54,6 +54,23 @@ final class NotchCapsuleController {
 	private final class UnfocusableWindow: NSWindow {
 		override var canBecomeKey: Bool { false }
 		override var canBecomeMain: Bool { false }
+
+		/// Exactly where the geometry put it, and nothing nudged.
+		///
+		/// AppKit's default holds a window's frame inside the screen's *visible* frame —
+		/// below the menu bar — which is right for every other window and exactly wrong for
+		/// this one. The panel is meant to sit at the very top of the screen, behind the
+		/// housing, and "below the menu bar" is the wrong answer by precisely the depth of
+		/// the menu bar. The result is a panel hanging underneath a gap instead of growing
+		/// out of the notch, and the taller the panel is drawn the more obvious the gap
+		/// becomes — which is why it only started looking wrong once the panel got deeper.
+		///
+		/// Returning the proposed frame verbatim opts out. Nothing else here positions the
+		/// window; `geometry(on:)` computes the top of the frame as the top of the screen,
+		/// so with this in place that is where it is.
+		override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+			frameRect
+		}
 	}
 
 	// MARK: - Presentation
@@ -222,15 +239,24 @@ final class NotchCapsuleController {
 		// Falls back to a sensible pill on a screen with no notch.
 		let notchHeight = NotchMetrics.height(on: screen)
 
-		// Wider than the physical cutout on purpose.
+		// The cutout's own width, and nothing either side of it.
 		//
-		// Matching the cutout exactly seemed right, but notch apps — Dynamic Lake among
-		// them — draw a wider bar over that area, and a panel at the true cutout width
-		// steps in narrower underneath it. The mismatch is what reads as wrong. This
-		// matches the island those apps present rather than the hardware behind it.
-		// Measured off Dynamic Lake's own panel: ~280pt across on a 179pt cutout.
-		let notchWidth = (NotchMetrics.width(on: screen) ?? 180) * 1.56
-			+ Preferences.shared.notchWidthAdjust
+		// This was `* 1.56` — ~280pt across a 179pt cutout — to match the bar notch apps
+		// draw over this area. Dynamic Lake's measures that, and a panel at the true cutout
+		// width stepped in narrower underneath it, which read as wrong. The trade was the
+		// extra ~50pt a side, and it existed only to hold the padlock: with the padlock gone
+		// that width had nothing left to carry, so the panel went to exactly the cutout's
+		// width and only travelled downward.
+		//
+		// It is wider again, and for a different reason. The panel a notch app actually
+		// draws is not the cutout's width — it is about a third broader, with the top of it
+		// held back to the cutout and a shoulder opening downward into the body. The extra
+		// is the panel; the part behind the camera housing is still exactly the housing's
+		// own width, which is what keeps it invisible there. `notchWidthAdjust` is on top
+		// of that, and the floor is the cutout: a panel narrower than the housing would put
+		// the housing's own rounded bottom corners on screen as shoulders of its own.
+		let cutout = NotchMetrics.width(on: screen) ?? 180
+		let notchWidth = max(cutout, cutout * 1.30 + Preferences.shared.notchWidthAdjust)
 
 		// The window spans the notch as well as the area below it, so the black runs
 		// continuously from the physical cutout into the panel.
@@ -239,8 +265,9 @@ final class NotchCapsuleController {
 		// cutout is true black, the wallpaper behind the menu bar usually is not, and the
 		// join between them read as a border. Overlapping removes the join entirely — the
 		// part behind the cutout is simply never seen.
-		// Also measured: the panel hangs ~66pt below the menu bar, not the 38 I guessed.
-		// The short drop was what made it read as a stub rather than a panel.
+		// Also measured: 66pt below the menu bar read as a stub rather than a panel. The
+		// drop is not that any more — it is square, as deep as the bar it hangs from is
+		// wide, which is both deeper than the stub and the shape a square clip wants.
 		// The island is a separate object below the housing, so the window has to carry the
 		// gap and the island's own height on top of what an attached drop needs — plus room
 		// underneath for its shadow.
@@ -256,11 +283,16 @@ final class NotchCapsuleController {
 		let isEarFlank =
 			Preferences.shared.panelShape == .attached
 			&& Preferences.shared.glyphPlacement == .ear && hasNotch
-		let cutout = NotchMetrics.width(on: screen) ?? 180
 		// Always reserved, captions or not. Tying this to the captions toggle made the
 		// panel a third shorter for anyone who turned captions off, and the owner's
 		// call is that the panel keeps its size — the toggle hides words, it does not
 		// shrink the thing. Do not make this conditional again.
+		//
+		// For the attached drop it is no longer a band tacked underneath: the drop is
+		// square, so it already holds far more room than the 30 this used to add, and the
+		// mark and the caption both sit inside that square. Still unconditional — the
+		// square depends on nothing. Returned either way, because a change in this value
+		// is what tells `show` the window has to be rebuilt.
 		//
 		// The island, the dynamic island and the ear flank carry their captions inline,
 		// so none reserves room below.
@@ -268,11 +300,17 @@ final class NotchCapsuleController {
 		// The dynamic island's expanded state is up to 340 x 44 below a 6pt gap, plus
 		// shadow room underneath — mirrors DynamicIslandMetrics in NotchCapsule,
 		// which this file cannot see (it is private to the view).
+		//
+		// The attached drop is square: exactly as deep as the panel is wide, so the square
+		// unlock clip sits in a square rather than standing small and adrift in a strip
+		// three times as wide as it was deep. Capped at the cutout plus 72pt so a large
+		// width adjustment cannot drag the panel up into an absurd tower — inside that cap
+		// the two are the same number, which is what makes it square. `challengeRoom` lives
+		// inside this rather than being added on top of it.
 		let dropHeight =
 			(isIsland ? IslandMetrics.dropHeight(cutoutWidth: cutout)
 				: isDynamicIsland ? (6 + 44 + IslandMetrics.shadowRoom)
-				: isEarFlank ? 8 : 66)
-			+ challengeRoom
+				: isEarFlank ? 8 : min(notchWidth, cutout + 72))
 			+ Preferences.shared.notchHeightAdjust
 		// The ear flank widens its face side to fit a caption (EarFlankMetrics in
 		// NotchCapsule: 54pt flank, 6pt gap, up to 170pt of words, 4pt padding) and

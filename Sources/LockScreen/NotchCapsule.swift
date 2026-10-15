@@ -151,14 +151,6 @@ final class NotchCapsuleModel {
 			return false
 		}
 
-		/// The padlock is drawn in every phase.
-		///
-		/// It used to disappear while scanning and come back for the unlock, which made it a
-		/// thing that flickered rather than a state you can read: the padlock *is* the answer
-		/// to "is this Mac locked", and that question has an answer the whole time. It stays
-		/// put and changes at the one moment its answer changes.
-		var showsLockChip: Bool { true }
-
 		/// What the mark in the panel announces to VoiceOver.
 		///
 		/// On the phase rather than on either mark, because there are two marks — the drawn
@@ -235,7 +227,13 @@ enum NotchAnimation {
 	/// Growing out. A spring, because the panel emerges from a physical object and should
 	/// carry a little momentum doing it — and because a spring survives interruption, which
 	/// matters when a face arrives while the panel is still on its way out.
-	static let expand = Animation.spring(response: 0.3, dampingFraction: 0.9)
+	///
+	/// Tuned for the travel it now covers. The panel is a square hanging a hundred and
+	/// eighty points down the screen, not a bar opening twenty, so the response is longer
+	/// — 0.3s read as a snap on that much distance — and the damping is loose enough to
+	/// actually leave the notch with the momentum the comment promises: 0.9 is almost
+	/// critically damped and barely moves as anything but a lerp.
+	static let expand = Animation.spring(response: 0.36, dampingFraction: 0.8)
 	static let reducedDuration: TimeInterval = 0.14
 	static let reduced = Animation.easeOut(duration: reducedDuration)
 	static let feedback = Animation.easeOut(duration: 0.18)
@@ -330,14 +328,44 @@ struct NotchCapsule: View {
 	/// A radius proportional to the drop goes to nothing as the panel retracts, and the last
 	/// thing you see before it disappears is a hard-cornered rectangle. The floor keeps the
 	/// resting lip rounded, which is the whole reason it hangs below the cutout at all.
-	/// Capped at 26, not 15.
+	/// Scaled to the panel, not capped at a number chosen for a smaller one.
 	///
-	/// 15 was set when the panel was small, and on a fully dropped panel it reads as a
-	/// square-cornered box — the corner is there but too tight to see against 160pt of
-	/// height. The floor and the divisor are unchanged, so the retracting animation still
-	/// keeps its rounded lip all the way down; only the ceiling moved.
+	/// It was 15, then 26 — each a constant picked while the panel was one size, and each
+	/// reading as a square-cornered box once it wasn't: the corner was there but too tight
+	/// to see against a couple of hundred points of height. The ceiling is a little over a
+	/// quarter of the panel's own width now, so it is round on any screen instead of round
+	/// on the one it was tuned on.
+	///
+	/// The floor and the divisor are untouched, so the radius still shrinks away as the
+	/// panel retracts and the last thing on screen is a rounded lip rather than a hard
+	/// rectangle. The ceiling only ever binds on a fully dropped panel.
+	///
+	/// A curve this size takes a real bite out of the two bottom corners, so the caption
+	/// is given the wall's own bite back to wrap inside — see `captionMaxWidth`. The mark
+	/// is nowhere near it.
 	private var cornerRadius: CGFloat {
-		usesCompactBar ? 9 : min(26, max(9, max(0, visibleHeight) / 1.9))
+		usesCompactBar ? 9 : min(max(0, width) * 0.28, max(9, max(0, visibleHeight) / 1.9))
+	}
+
+	/// Width the caption may use, so the bottom corner never runs out from under it.
+	///
+	/// Nothing in the drop is clipped — only the panel's own background is — so a caption
+	/// line that reached past the curve would go on printing itself onto the wallpaper
+	/// beside the black. That reads as a bug rather than as type; wrapping a little
+	/// earlier does not.
+	///
+	/// This is the corner's horizontal bite, `r − √(r² − (r − d)²)`, measured at the
+	/// caption's lowest possible line: two of them, under the mark, `40pt` down from
+	/// where the mark's frame ends (7pt of spacing plus ~27pt for a second line of 11pt
+	/// type, against the 28pt band the layout reserves). Above the curve the bite is zero
+	/// and the caption gets the full width, which is what it had before the corner grew —
+	/// so a small radius is a no-op here.
+	private var captionMaxWidth: CGFloat {
+		let radius = cornerRadius
+		let distance = (visibleHeight - glyphSide - 40) / 2
+		guard distance > 0, radius > distance else { return width }
+		let bite = radius - sqrt(2 * radius * distance - distance * distance)
+		return max(0, width - 2 * bite)
 	}
 
 	// MARK: - Island
@@ -442,6 +470,14 @@ struct NotchCapsule: View {
 	/// nothing; as it drops, the flare opens with it so the join is always the width of the
 	/// thing it is joining.
 	private var usesCompactBar: Bool { isIsland || isCompactPhase }
+
+	/// Whether the drop is actually out rather than tucked behind the cutout.
+	///
+	/// Two conditions because two different things open it. `expanded` only ever changes
+	/// when the window is mounted or dismissed; the growth itself comes from the phase
+	/// stopping being compact, since `currentHeight` is what that reads. Keying the motion
+	/// on either alone left it keyed on the one that never fired at the interesting moment.
+	private var isDropOut: Bool { expanded && !isCompactPhase }
 
 	// MARK: - Ear flank (Connected + Beside the camera)
 
@@ -833,16 +869,38 @@ struct NotchCapsule: View {
 		// second spring on the same value fought it over scale and opacity mid-morph.
 	}
 
+	/// How far the panel widens below the housing, each side.
+	///
+	/// It used to read `visibleHeight`, which grew it to 17pt a side in the same frames the
+	/// panel fell — the drop flared outward *as well as* coming down — so it was frozen at
+	/// the resting value instead, a third of a point. That stopped the outline moving
+	/// sideways, but it also stopped it flaring at all: the panel ended up a plain
+	/// rectangle at exactly the cutout's width.
+	///
+	/// Derived from the panel's own width, which does not change however the panel is
+	/// animating. The shoulder is part of the outline rather than a second thing happening
+	/// during the drop: it never moves sideways, it is simply revealed as the panel
+	/// descends past the housing that was covering it.
+	///
+	/// Only where there *is* a housing to hide behind. With no notch on the screen there is
+	/// nothing covering the band, so the band is the band: a 180pt neck at the top of the
+	/// screen with the body starting below it, which is a panel that has come off the edge
+	/// rather than one hanging from it. No notch, no shoulder — the body runs the whole way
+	/// up to the edge and the panel is flush again.
 	private var flareRadius: CGFloat {
-		min(17, max(0, usesCompactBar ? restingBarHeight - notchInset : visibleHeight) / 2.4)
+		guard hasNotch else { return 0 }
+		return max(0, (backgroundWidth - cutoutWidth) / 2)
 	}
+
+	/// The shoulder's vertical run: twice its width. A quarter turn is as tall as it is
+	/// wide, which reads as a funnel; this is steeper, and reads as a shoulder.
+	private var flareSpan: CGFloat { flareRadius * 2 }
 
 	private var shape: NotchPanelShape {
-		NotchPanelShape(topRadius: flareRadius, bottomRadius: cornerRadius)
+		NotchPanelShape(
+			flare: .outward, topRadius: flareRadius, flareHeight: flareSpan,
+			topBand: notchInset, bottomRadius: cornerRadius)
 	}
-
-	/// The visible screen either side of the cutout, in whichever shape is currently drawn.
-	private var earWidth: CGFloat { max(0, (compactBarWidth - cutoutWidth) / 2) }
 
 	var body: some View {
 		ZStack(alignment: .top) {
@@ -863,16 +921,12 @@ struct NotchCapsule: View {
 				dynamicBody
 			} else {
 				background
-				// Widened by the flare on each side, not narrowed by it.
-				//
-				// `NotchPanelShape` insets its body to leave room for the flares, so
-				// passing `backgroundWidth` straight through made the panel's body 2×12pt
-				// narrower than it had been — the walls moved inward and the panel stopped
-				// lining up with the cutout. Adding the flare back on means the body stays
-				// exactly `backgroundWidth` and the wings extend beyond it, which is what
-				// "flared" is supposed to mean.
+				// The flare lives *inside* this width now, not outside it: the panel's top
+				// band is held back to the cutout's width and the body is the full frame, so
+				// the shoulder is the difference between the two. Widening the frame to hold
+				// the flare instead would have put the wings either side of the camera.
 				.frame(
-					width: (expanded && usesCompactBar ? compactBarWidth : backgroundWidth) + flareRadius * 2,
+					width: backgroundWidth,
 					height: expanded
 						? (isIsland ? restingBarHeight : currentHeight)
 						: notchInset)
@@ -907,28 +961,8 @@ struct NotchCapsule: View {
 						value: islandIsOut)
 			}
 
-			// Locked: a padlock beside the cutout, at menu bar height.
-			//
-			// It used to hang below the notch on a stub of panel, which is the one place it
-			// could not go — the drop is the *active* state, so a resting padlock sitting in
-			// it said the panel was doing something when it was doing nothing. Notch apps
-			// put a resting indicator in the screen either side of the housing instead, and
-			// that is space this window already covers.
-		// The padlock stays closed for the wait: pending shows the waiting words in the
-		// drop and the same padlock shut where it has sat all along. Only the confirmed
-		// unlock opens it.
-			if model.phase.showsLockChip && !isEarFlank && !isDynamicIsland {
-				lockChip
-					// Always positioned against the *resting* bar, never the panel.
-					//
-					// This used `backgroundWidth`, which is the resting bar while compact and
-					// the full window once a panel drops — so the padlock slid outward the
-					// moment scanning began, ending up further left than the ear it had been
-					// sitting in. The bar it belongs to does not move, so neither should it.
-					.frame(width: compactBarWidth, alignment: .leading)
-					.opacity(expanded ? 1 : 0)
-					.transition(.opacity)
-			}
+			// No padlock beside the cutout, and nothing else standing in the screen either
+			// side of it — the panel now hangs at exactly the cutout's width.
 
 			if showsDrop && !isIsland && !isEarFlank && !isDynamicIsland {
 				VStack(spacing: 7) {
@@ -936,6 +970,12 @@ struct NotchCapsule: View {
 						.frame(width: glyphSide, height: glyphSide)
 					challengeCaption
 				}
+					// `showsDrop` takes the whole view out of the hierarchy the moment the
+					// phase goes compact again, and without a transition it went with no
+					// animation at all: the mark stopped existing while the panel was still
+					// sitting there fully open, a beat before the panel itself moved. Fading
+					// it on the way out puts the glyph and the panel leaving together.
+					.transition(.opacity)
 					.animation(reduceMotion ? nil : NotchAnimation.feedback, value: model.phase.captionText)
 					// Centred in the solid band — not the whole window (whose top third is
 					// behind the cutout) and not the whole visible drop (whose lower part
@@ -943,21 +983,36 @@ struct NotchCapsule: View {
 					.padding(.top, glyphTop)
 					.opacity(expanded ? 1 : 0)
 					.scaleEffect(expanded || reduceMotion ? 1 : 0.94, anchor: .top)
-					// Out before the panel is, so the panel never closes over a glyph that
-					// is still solid — that overlap is what made the retract look like two
+					// On the way out it rides the panel's own spring, so the glyph and the
+					// panel move as one object instead of the glyph arriving on its own 0.18s
+					// ease-out a beat ahead of the drop it is standing in — which also put it
+					// outside the panel for the frames the panel was still growing into.
+					// On the way back it stays quicker than the panel: the glyph has to be
+					// gone before the panel closes over it, or the retract reads as two
 					// separate events instead of one.
-					.animation(reduceMotion ? nil : NotchAnimation.feedback, value: expanded)
+					.animation(
+						reduceMotion ? nil
+							: (expanded ? NotchAnimation.expand : NotchAnimation.feedback),
+						value: expanded)
 			}
 		}
 		.frame(width: width, height: height, alignment: .top)
-		// Separate transactions: expand/retract timing for the drop, quicker
-		// feedback timing for phase and caption changes.
+		// The drop's motion, keyed on whatever actually opens it.
+		//
+		// Both halves, because both drive it: `expanded` only flips when the window mounts
+		// or is dismissed, while the growth itself comes from `isCompactPhase` through
+		// `currentHeight`. Keyed on `expanded` alone the spring and the retract curve were
+		// almost never the animation that played — the panel opened and closed on the
+		// 0.18s feedback ease-out meant for a line of caption text, fast and flat, with
+		// nothing of a hundred and eighty points of travel behind it.
 		.animation(
-			reduceMotion ? nil : (expanded ? NotchAnimation.expand : NotchAnimation.retract),
-			value: expanded)
+			reduceMotion ? nil : (isDropOut ? NotchAnimation.expand : NotchAnimation.retract),
+			value: isDropOut)
+		// Separate transaction: quicker feedback timing for caption changes only. The phase
+		// used to be in this key, which is how the drop ended up on it.
 		.animation(
 			reduceMotion ? nil : NotchAnimation.feedback,
-			value: [String(describing: isCompactPhase), model.phase.captionText ?? ""].joined(separator: "|"))
+			value: model.phase.captionText ?? "")
 		.symbolEffectsRemoved(reduceMotion)
 	}
 
@@ -989,6 +1044,8 @@ struct NotchCapsule: View {
 						.fixedSize(horizontal: false, vertical: true)
 				}
 				.foregroundStyle(.white)
+				// Wrap inside the curve rather than across it.
+				.frame(width: captionMaxWidth)
 				.opacity(hidesReturnCaption || !model.showsCaptions ? 0 : 1)
 				// Always hidden: GazeFaceMark already announces this same text, so
 				// exposing the caption would read every state twice.
@@ -1177,47 +1234,6 @@ struct NotchCapsule: View {
 	/// solid black and has nothing to gain.
 	private var lightWallpaperBoost: Double { model.prefersOpaque ? 0.22 : 0 }
 
-	/// The padlock, in the screen beside the cutout.
-	///
-	/// A bare glyph, with nothing behind it.
-	///
-	/// It used to sit in a circle — `black 0.55` over `.ultraThinMaterial`, ringed in white.
-	/// Every one of those layers was working against it: a translucent dark fill laid over a
-	/// band that is *already* black comes out **lighter** than its surroundings, so the
-	/// container read as a grey disc stuck onto the notch, and the ring drew a hard outline
-	/// around the blob. It looked applied, not built in.
-	///
-	/// The band it stands on is the panel's own black, so there is nothing to separate the
-	/// glyph from — it can simply be drawn into the bar. That is the whole difference
-	/// between a status indicator and a sticker.
-	private var lockChip: some View {
-		Image(systemName: model.phase == .unlocked ? "lock.open.fill" : "lock.fill")
-			.accessibilityHidden(true)
-			.font(.system(size: 11, weight: .semibold))
-			// White, not green. This is the menu bar's own vocabulary — the padlock beside
-			// the cutout is a status glyph like the ones to its right, and those are never
-			// coloured. Green was borrowed from a confirmation panel that no longer exists.
-			.foregroundStyle(.white)
-			// The shackle morphs rather than the glyph swapping, so it reads as one padlock
-			// opening rather than two icons exchanged.
-			.contentTransition(.symbolEffect(.replace.magic(fallback: .replace.downUp)))
-			// The one mechanical beat in an otherwise smooth sequence: a lock lets go all at
-			// once.
-			.symbolEffect(.bounce.up, options: .speed(0.9), value: model.phase == .unlocked)
-			// No chip behind it.
-			//
-			// It briefly had one, added when the resting panel was hidden behind the housing
-			// and the padlock was left standing on bare wallpaper with nothing to read
-			// against. Now that the panel is back to full width, the glyph stands on the
-			// panel's own black again — and a translucent dark chip laid over black comes out
-			// *lighter* than what surrounds it, which is what made it look like a sticker
-			// pasted next to the notch rather than part of it.
-			//
-			// Optically centred in the bar it stands on, lip included — centring it on the
-			// housing alone pushed it up against the top edge once the bar grew.
-			.frame(width: earWidth, height: restingBarHeight)
-	}
-
 	/// Flush with the cutout while resting, the full drop once it is scanning.
 	///
 	/// The 11pt lip this had was almost the entire overhang: the notch is 32pt tall and a
@@ -1240,36 +1256,24 @@ struct NotchCapsule: View {
 	/// wallpaper between them; a point of overlap guarantees they meet.
 	private var restingBarHeight: CGFloat { notchInset + 1 }
 
-	/// Narrower while resting, full width once it drops.
+	/// The width the panel is drawn at — the body's, in every state.
 	///
-	/// Deliberately smaller than the bar a notch app draws over the same area. Dynamic Lake
-	/// Pro's is about 276pt across and flush with the menu bar; ours resting inside that
-	/// disappears under it entirely, instead of peeking out a few points wider and lower and
-	/// reading as a second notch behind the first.
+	/// It collapsed to the cutout's width whenever the panel was not expanded, so that the
+	/// retracted bar would end up behind the housing. That is not needed any more, and it
+	/// was not free: two widths means the outline changes sideways the moment the panel
+	/// starts moving, which is the one thing it must never do.
 	///
-	/// It still has to look right on its own, so this is a smaller version of the same shape
-	/// rather than nothing at all — rounded, ears either side of the housing, just tighter.
+	/// The retraction is the shape's job instead. The top band is held at the cutout's own
+	/// width for the height of the housing, so a panel drawn back up to that height is at
+	/// the housing's width whether or not its frame is — fully covered, with the shoulder
+	/// that is wider than the housing never reaching past it.
+	///
+	/// One number in every state, and the bar at rest and the panel once it drops are
+	/// separated by a shoulder rather than by a width, which is what makes the drop read as
+	/// the notch growing rather than as a pill opening underneath it.
 	private var backgroundWidth: CGFloat {
-		// Going home: narrow to the cutout, so the whole shape ends up behind the housing.
-		//
-		// The retract used to bring the height down to the menu bar band and stop there,
-		// leaving the bar's ears — 36pt either side of the camera housing — sitting on open
-		// menu bar. Those are visible screen, so ordering the window out made them disappear
-		// in one frame: the height animated beautifully and then the last of it went *boop*.
-		//
-		// Collapsing the width as well means the bar slides in behind the cutout and there is
-		// nothing left on screen to pop when the window goes.
-		guard expanded else { return cutoutWidth }
-		return isCompactPhase ? compactBarWidth : width
+		width
 	}
-
-	/// The bar at rest: the housing plus a short ear either side.
-	private var compactBarWidth: CGFloat {
-		min(width, cutoutWidth + 2 * Self.restingEar)
-	}
-
-	/// Screen either side of the housing that the resting bar covers.
-	private static let restingEar: CGFloat = 36
 
 	/// The part of the panel that actually shows below the cutout.
 	private var visibleHeight: CGFloat { currentHeight - notchInset }
@@ -1288,14 +1292,27 @@ struct NotchCapsule: View {
 	private var showsDrop: Bool { !isCompactPhase }
 
 	/// Vertical room the challenge caption needs in the drop — held whether or not a
-	/// caption is currently showing.
+	/// caption is currently showing, and held whatever the phase does.
 	///	///
 	/// Reserving it on the caption's *presence* is what made the mark change size and
 	/// position the instant a prompt cleared, which is the same instant the unlock animation
 	/// begins: the tick appeared larger and lower than the face that had just been there, so
 	/// the whole mark seemed to jump. The band is now always held, so the mark is one size in
 	/// every phase of the drop and only the caption fades in and out beneath it.
+	///
+	/// Still held against every *phase* — the one thing it is not held against is the Show
+	/// captions **setting**, which `glyphTop` reads to decide whether there is a band to sit
+	/// above. That is a preference read before the panel is ever shown, so it cannot change
+	/// underneath a mark that is already on screen, and the jump this band exists to
+	/// prevent stays prevented. Its size half still applies either way, so the mark does not
+	/// change size with the setting — only how high it sits.
 	private static let captionBand: CGFloat = 28
+	/// Square, and never wider than the panel it is standing in.
+	///
+	/// The drop is drawn at `width`, so `width` is the ceiling — sizing it off anything
+	/// wider could put the mark outside the panel. The height binds first on a square
+	/// panel, so this only comes into play if the drop is ever made shallower than it is
+	/// wide.
 	private var glyphSide: CGFloat {
 		model.shape == .island
 			? min(islandWidth, islandHeight) * 0.62
@@ -1303,13 +1320,25 @@ struct NotchCapsule: View {
 	}
 
 	/// Sits high in the drop, where the panel is still dark enough to carry it.
+	///
+	/// High rather than centred because of the caption band beneath it. With **Show
+	/// captions** off there is no caption ever drawn for the whole time the panel is up,
+	/// so there is nothing to be high above: the band counts for zero and the mark centres
+	/// in the panel instead. That is exactly half the band — 14pt — of extra drop, which
+	/// is the difference between the mark sitting up top with a strip of empty black under
+	/// it and sitting where the panel is balanced.
+	///
+	/// `glyphSide` still reserves the band either way, so the mark is the same size with
+	/// captions on or off; only its position changes, and only against a preference that
+	/// was read before the panel appeared — never a value that moves under it.
 	private var glyphTop: CGFloat {
 		guard !isIsland else {
 			// Centred, because an island has no fade to stay clear of and no housing to sit
 			// under — it is a panel in its own right.
 			return notchInset + Self.islandGap + (islandHeight - glyphSide) / 2
 		}
-		return notchInset + max(6, (visibleHeight - glyphSide - Self.captionBand) / 2)
+		let clearBelow = model.showsCaptions ? Self.captionBand : 0
+		return notchInset + max(6, (visibleHeight - glyphSide - clearBelow) / 2)
 	}
 
 	private var content: some View {

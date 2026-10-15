@@ -1,54 +1,165 @@
 import SwiftUI
 
-/// The panel's outline: rounded at the bottom, and **flared outward** at the top.
+/// The panel's outline: rounded at the bottom, and joined to the housing at the top.
 ///
-/// The flare is the whole point, and it is what the panel was missing. Its shape was an
-/// `UnevenRoundedRectangle` with `topLeadingRadius: 0, topTrailingRadius: 0` — square
-/// across the top, and wider than the cutout. A rectangle whose top edge meets the screen
-/// edge in a hard corner reads as a box hanging *below* the notch. The notch stays a notch
-/// and the panel stays a separate thing stuck underneath it.
+/// Two ways of doing that join, because there are two things that need one.
 ///
-/// What makes it read as the notch *growing* is a concave curve at each top corner, turning
-/// outward into the screen edge, so there is no corner at all where the two meet — the
-/// panel's side wall bends into the top edge and keeps going. Apple's own Dynamic Island
-/// does this, and it is the difference between "attached" and "adjacent".
+///   - **`.outward`** is the panel that hangs below the housing, and it is the one that
+///     matters. Its top edge is held at the *cutout's own width*, straight down as far as
+///     the bottom of the housing, and only then opens outward on a shoulder into a body
+///     that is a good third wider than the cutout. That is the whole reason it can be
+///     wider at all: the part sitting behind the housing is never wider than the housing,
+///     so the extra width only ever appears below it. A rectangle that was simply wider
+///     would put wings of black either side of the camera the moment it was drawn.
 ///
-/// `UnevenRoundedRectangle` cannot express it: its radii only ever round *inward*. So the
-/// outline is drawn, and the two halves are drawn differently on purpose:
+///   - **`.inward`** is the older flare, and it is the right one for the ear flank. There
+///     the top edge is the widest thing on screen — it runs to the screen edge across the
+///     menu bar — and the walls tuck in beneath it.
 ///
-///   - **The bottom** reuses `UnevenRoundedRectangle`'s own path, so the bottom corners
-///     stay Apple's continuous curvature rather than becoming circular arcs. That geometry
-///     was already right and there is no reason to reimplement it worse.
-///   - **The top** flares are quadratic curves, which is exact for this shape: a concave
-///     quarter-turn from a vertical wall to a horizontal edge is what a quadratic with the
-///     control point at the corner draws.
+/// What makes a panel read as the notch *growing* rather than as a box stuck underneath it
+/// is that there is no corner anywhere at the join: the side wall bends into the shoulder
+/// and keeps going. Both flares are drawn as curves tangent to a vertical wall at each end
+/// for exactly that reason, and the bottom reuses `UnevenRoundedRectangle`'s own path so
+/// the corners there stay Apple's continuous curvature rather than becoming circular arcs.
 ///
-/// The idea, and the observation that the flare is what makes a notch panel look attached,
-/// come from reading Glance (MIT, © 2026 Jonathan Zhou) —
-/// <https://github.com/jonnyoo/glance>. Its `NotchShape` goes further and lifts the real
-/// continuous control points out of a rendered `UnevenRoundedRectangle`; this composes the
-/// same primitive instead, which keeps Apple's curvature without the path surgery. See
-/// NOTICE.
+/// The idea that the flare is what makes a notch panel look attached come from reading
+/// Glance (MIT, © 2026 Jonathan Zhou) — <https://github.com/jonnyoo/glance>. Its
+/// `NotchShape` lifts the real continuous control points out of a rendered
+/// `UnevenRoundedRectangle`; this composes primitives instead, which keeps Apple's
+/// curvature without the path surgery. See NOTICE.
 struct NotchPanelShape: Shape {
 
-	/// How far the top corners flare out into the screen edge. Also how far the body is
-	/// inset from the full width, since the flare has to have somewhere to go.
+	/// Which way the top turns: opening outward below the housing, or inward from the
+	/// screen edge above it.
+	enum Flare { case inward, outward }
+
+	var flare: Flare = .inward
+
+	/// How far the flare runs horizontally, each side.
+	///
+	/// For `.outward` that is also exactly how much wider the body is than its own top
+	/// edge, which is what holds the top band to the cutout's width.
 	var topRadius: CGFloat
+	/// Vertical run of an `.outward` flare. A quarter turn is as tall as it is wide; the
+	/// shoulder this panel wants is steeper than that, which reads as a shoulder rather
+	/// than a funnel, so it is stated separately. Ignored for `.inward`.
+	var flareHeight: CGFloat = 0
+	/// Straight section above an `.outward` flare — the height of the housing, so the
+	/// band is exactly what the physical cutout covers. Ignored for `.inward`.
+	var topBand: CGFloat = 0
 	/// The ordinary inward rounding at the bottom two corners.
 	var bottomRadius: CGFloat
 
 	/// Animatable, so growing and retracting interpolates the outline rather than swapping
 	/// between two of them. Without this the panel would pop between shapes whenever the
 	/// radius changes with height.
-	var animatableData: AnimatablePair<CGFloat, CGFloat> {
-		get { AnimatablePair(topRadius, bottomRadius) }
+	///
+	/// `flare` and `topBand` are not: both are fixed by the screen and by the style, and
+	/// neither changes while a panel is on screen.
+	var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+		get { AnimatablePair(topRadius, AnimatablePair(flareHeight, bottomRadius)) }
 		set {
 			topRadius = newValue.first
-			bottomRadius = newValue.second
+			flareHeight = newValue.second.first
+			bottomRadius = newValue.second.second
 		}
 	}
 
 	func path(in rect: CGRect) -> Path {
+		switch flare {
+		case .inward: return inwardPath(in: rect)
+		case .outward: return outwardPath(in: rect)
+		}
+	}
+
+	// MARK: - Outward (the panel hanging below the housing)
+
+	/// A rounded-bottom rectangle at the *body's* width, with the two top corners punched
+	/// back out of it.
+	///
+	/// The shoulders used to be filled wedges laid against a narrower body. Every join
+	/// between those pieces was two antialiased edges on the same coordinate — a faint seam
+	/// running down each side of the panel — and the bottom rounding belonged to whichever
+	/// piece owned it, so the panel was square-cornered for the whole first stretch of its
+	/// travel while it was still inside the flare. One rectangle and two holes has neither
+	/// problem: the bottom is Apple's geometry in every frame, and the only edges in the
+	/// result are the outline's own.
+	///
+	/// Winding is the whole mechanism. The rectangle is added in the ordinary direction and
+	/// each hole in the opposite one, so under the non-zero rule the holes take their area
+	/// straight back out again.
+	private func outwardPath(in rect: CGRect) -> Path {
+		// Clamped, because every one of these is driven by the panel's height and the panel
+		// starts at nothing. Unclamped, a height smaller than the band produces a
+		// self-crossing path that renders as a knot for the first frames of the animation.
+		let run = max(0, min(topRadius, rect.width / 2))
+		let band = max(0, min(topBand, max(0, rect.height)))
+		let span = max(0, min(flareHeight, max(0, rect.height - band)))
+		let bottom = max(0, min(bottomRadius, rect.width / 2, max(0, rect.height)))
+
+		var path = Path()
+		path.addPath(
+			UnevenRoundedRectangle(
+				topLeadingRadius: 0,
+				bottomLeadingRadius: bottom,
+				bottomTrailingRadius: bottom,
+				topTrailingRadius: 0,
+				style: .continuous
+			).path(in: rect))
+
+		guard run > 0 else { return path }
+
+		// Enough to clear the rectangle's own edge. Punching exactly to the boundary leaves
+		// the rectangle's antialiased edge behind as a hairline along the top of the panel.
+		let bite: CGFloat = 1
+
+		let bandTop = rect.minY + band
+		let base = bandTop + span
+		let mid = bandTop + span / 2
+		let left = rect.minX + run
+		let right = rect.maxX - run
+		let outside = rect.minX - bite
+		let beyond = rect.maxX + bite
+		let above = rect.minY - bite
+
+		// Left: everything outside the housing's wall, down to where the shoulder has
+		// opened fully. The curve leaves the wall going down and reaches the body's wall
+		// going down, so with the wall above it the outline is one unbroken line — no
+		// corner at the top of the shoulder, none at the bottom.
+		path.move(to: CGPoint(x: left, y: above))
+		path.addLine(to: CGPoint(x: outside, y: above))
+		path.addLine(to: CGPoint(x: outside, y: base))
+		path.addCurve(
+			to: CGPoint(x: left, y: bandTop),
+			control1: CGPoint(x: outside, y: mid),
+			control2: CGPoint(x: left, y: mid))
+		path.closeSubpath()
+
+		// Right: the mirror, wound the other way round so that it subtracts as well.
+		path.move(to: CGPoint(x: right, y: above))
+		path.addLine(to: CGPoint(x: right, y: bandTop))
+		path.addCurve(
+			to: CGPoint(x: beyond, y: base),
+			control1: CGPoint(x: right, y: mid),
+			control2: CGPoint(x: beyond, y: mid))
+		path.addLine(to: CGPoint(x: beyond, y: above))
+		path.closeSubpath()
+
+		return path
+	}
+
+	// MARK: - Inward (the ear flank, drawn across the menu bar)
+
+	/// The older join: a body inset from the frame, with a concave quarter turn at each
+	/// top corner running out to meet the screen edge, so the bar's walls bend into the
+	/// top edge instead of meeting it in a hard corner.
+	///
+	/// The two halves are drawn differently on purpose. The bottom reuses
+	/// `UnevenRoundedRectangle`'s own path so its corners stay Apple's continuous
+	/// curvature; the flares are quadratic curves, which is exact for this shape — a
+	/// concave quarter turn from a vertical wall to a horizontal edge is what a quadratic
+	/// with the control point at the corner draws.
+	private func inwardPath(in rect: CGRect) -> Path {
 		// Clamped, because both radii are driven by the panel's height and the panel starts
 		// at zero. Unclamped, a height smaller than the radius produces a self-crossing
 		// path that renders as a knot for the first frames of the animation.
@@ -87,8 +198,8 @@ struct NotchPanelShape: Shape {
 		// Abutting on the same coordinate looks correct and renders wrong: both edges get
 		// antialiased against the background, so the join shows as a faint seam running
 		// down each side of the panel. Overlapping by a point puts the boundary inside
-		// filled area where it cannot be seen, and changes nothing about the outline —
-		// the body already covers everything the overlap adds.
+		// filled area where it cannot be seen, and changes nothing about the outline — the
+		// body already covers everything the overlap adds.
 		let bite: CGFloat = 1
 
 		// Left flare: along the screen edge, down the body's wall, then a concave quarter

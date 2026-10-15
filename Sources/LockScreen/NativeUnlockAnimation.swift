@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// The native unlock animation: the iOS-style Face ID mark, shipped as clips.
@@ -202,6 +203,7 @@ private struct NativeUnlockPlayer: NSViewRepresentable {
 		layer.frame = view.bounds
 		view.layer?.addSublayer(layer)
 
+		context.coordinator.view = view
 		context.coordinator.layer = layer
 		context.coordinator.load(url: url, looping: looping)
 		return view
@@ -217,28 +219,118 @@ private struct NativeUnlockPlayer: NSViewRepresentable {
 		if active { coordinator.player?.play() } else { coordinator.player?.pause() }
 	}
 
-	/// Holds the player, its looper, and the layer they draw into.
+	/// Holds the players, their loopers, and the layers they draw into.
 	///
-	/// Without a strong reference to the looper it is collected as soon as `makeNSView`
+	/// Without a strong reference to a looper it is collected as soon as `makeNSView`
 	/// returns and the clip plays exactly once.
 	final class Coordinator {
+		weak var view: PlayerHostingView?
 		var player: AVQueuePlayer?
 		var looper: AVPlayerLooper?
 		var layer: AVPlayerLayer?
 		var url: URL?
 		var looping: Bool?
 
+		/// A clip that has been superseded but is still standing under the new one.
+		private struct Retiring {
+			let layer: AVPlayerLayer
+			let player: AVQueuePlayer
+			let looper: AVPlayerLooper?
+		}
+
+		/// How long a superseded clip stays on screen underneath its replacement.
+		///
+		/// The replacement is stacked *above* it rather than swapped in for it, so whatever
+		/// was showing keeps drawing until the new clip has a frame of its own. Swapping in
+		/// a player whose item had not finished loading left the layer empty for exactly as
+		/// long as that load — and the load that matters lands on the instant the tick
+		/// appears, so the celebration arrived as a blank panel. Once the new clip renders
+		/// it is opaque and covers the old one completely, so keeping it costs nothing but
+		/// the safety.
+		private static let handover: TimeInterval = 0.6
+
+		/// The dissolve from one clip to the next.
+		private static let dissolve: TimeInterval = 0.18
+
 		func load(url: URL, looping: Bool) {
-			teardown()
+			let built = Self.makePlayer(url: url, looping: looping)
+
+			var retired: Retiring?
+			if let old = layer, let oldPlayer = player {
+				retired = Retiring(layer: old, player: oldPlayer, looper: looper)
+			}
 			self.url = url
 			self.looping = looping
+			self.player = built.player
+			self.looper = built.looper
 
+			guard let retired, let view else {
+				// Nothing on screen to dissolve from — the first clip simply takes the
+				// layer it was handed.
+				layer?.player = built.player
+				built.player.play()
+				return
+			}
+
+			// Above the outgoing layer, at the frame it is already pinned to, so the two
+			// line up without waiting on a layout pass to catch up.
+			let front = AVPlayerLayer()
+			front.videoGravity = .resizeAspect
+			front.frame = retired.layer.frame
+			front.player = built.player
+			view.layer?.addSublayer(front)
+			layer = front
+
+			built.player.play()
+			dissolve(front)
+			retire(retired)
+		}
+
+		/// Fades the incoming clip in over the outgoing one.
+		///
+		/// A real cross-dissolve rather than a cut, and one that cannot show a hole: the
+		/// outgoing clip is still underneath and still playing, so for as long as the
+		/// incoming clip has produced nothing, what is on screen is simply the outgoing
+		/// clip.
+		///
+		/// No Reduce Motion branch here — there cannot be one. Under Reduce Motion
+		/// `NotchFaceMark.clip` only resolves to a clip when a still exists, and
+		/// `NativeUnlockAnimation.media` takes that still, so this view is never built at
+		/// all with Reduce Motion on.
+		private func dissolve(_ front: AVPlayerLayer) {
+			front.opacity = 0
+			let fade = CABasicAnimation(keyPath: "opacity")
+			fade.fromValue = 0
+			fade.toValue = 1
+			fade.duration = Self.dissolve
+			fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+			front.add(fade, forKey: "dissolve")
+			// The model value, not the animation: when the animation completes and removes
+			// itself, the layer has to already be at full opacity or it disappears.
+			front.opacity = 1
+		}
+
+		/// Takes a superseded clip down once its replacement has had time to load.
+		private func retire(_ old: Retiring) {
+			DispatchQueue.main.asyncAfter(deadline: .now() + Self.handover) {
+				old.layer.removeFromSuperlayer()
+				old.looper?.disableLooping()
+				old.player.pause()
+				old.player.removeAllItems()
+			}
+		}
+
+		/// A player for one clip, looping or playing through once.
+		private static func makePlayer(url: URL, looping: Bool)
+			-> (player: AVQueuePlayer, looper: AVPlayerLooper?)
+		{
 			let player = AVQueuePlayer()
 			player.isMuted = true
 			// Nothing on the lock screen makes a sound, and a player that ducks the user's
 			// music in order to play silence is a thing real apps do.
 			player.audiovisualBackgroundPlaybackPolicy = .pauses
 
+			var looper: AVPlayerLooper?
 			if looping {
 				// A looper rather than seeking on `didPlayToEndTime`: the notification
 				// approach leaves a frame or two of nothing at the seam, which on a
@@ -251,19 +343,7 @@ private struct NativeUnlockPlayer: NSViewRepresentable {
 				player.actionAtItemEnd = .pause
 				player.insert(AVPlayerItem(url: url), after: nil)
 			}
-
-			self.player = player
-			layer?.player = player
-			player.play()
-		}
-
-		private func teardown() {
-			looper?.disableLooping()
-			looper = nil
-			player?.pause()
-			player?.removeAllItems()
-			player = nil
-			layer?.player = nil
+			return (player, looper)
 		}
 	}
 }
